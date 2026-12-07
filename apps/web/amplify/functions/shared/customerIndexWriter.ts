@@ -3,6 +3,7 @@ import { GetItemCommand, TransactWriteItemsCommand, type AttributeValue, type Tr
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { customerSearchDynamoClient, customerSourceTable, searchProjection } from "./customerSearchStore";
 import { INDEX_MAX_ENTRIES, INDEX_SOURCE_FIELDS, indexEntries, keyId, manifestKey, manifestKeys, type IndexManifest, type IndexSource } from "./customerSearchIndex";
+import { customerSearchFailure } from "./customerSearchDiagnostics";
 
 export type IndexSnapshot = { source: IndexSource | null; manifest: IndexManifest | null };
 export type IndexWriter = {
@@ -61,12 +62,15 @@ export function indexTransaction(id: string, snapshot: IndexSnapshot, customerTa
 
 /** A failed CAS rereads both rows; duplicate, delayed and backfill work always converges on current facts. */
 export async function synchronizeCustomer(id: string, writer: IndexWriter): Promise<void> {
-  if (!id || Buffer.byteLength(id) > 2048) throw new Error("Customer search source identity is invalid");
+  if (!id || Buffer.byteLength(id) > 2048) throw customerSearchFailure("source_identity");
   for (let attempt = 0; attempt < 3; attempt++) {
-    const snapshot = await writer.snapshot(id);
-    if (await writer.commit(id, snapshot)) return;
+    let snapshot: IndexSnapshot;
+    try { snapshot = await writer.snapshot(id); }
+    catch (error) { throw customerSearchFailure("snapshot", error); }
+    try { if (await writer.commit(id, snapshot)) return; }
+    catch (error) { throw customerSearchFailure("write", error); }
   }
-  throw new Error("Customer search maintenance conflicted; retry is required");
+  throw customerSearchFailure("conflict_retry");
 }
 
 export function indexWriter(indexTable = process.env.CUSTOMER_SEARCH_TABLE_NAME, client = customerSearchDynamoClient): IndexWriter {
@@ -91,7 +95,7 @@ export function indexWriter(indexTable = process.env.CUSTOMER_SEARCH_TABLE_NAME,
         const canceled = error as { name?: string; CancellationReasons?: { Code?: string }[] };
         if (canceled.name === "TransactionCanceledException" && canceled.CancellationReasons?.some((reason) => reason.Code === "ConditionalCheckFailed")) return false;
         // Never propagate provider details containing lookup keys or source facts into Lambda logs.
-        throw new Error("Customer search index write failed");
+        throw customerSearchFailure("write", error);
       }
     },
   };

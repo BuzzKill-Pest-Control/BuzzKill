@@ -21,6 +21,24 @@ The stream retains events for 24 hours. After a pause beyond retention, run a fr
 
 Partial stream failures return retry checkpoints without increasing Lambda's Errors metric. Each processed batch therefore emits a single [CloudWatch EMF](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html) event: namespace `BuzzKill/CustomerSearch`, metric `RecordFailures`, and only the runtime `FunctionName` dimension. Healthy batches emit zero. No record identity, sequence, token, event image, or provider error is logged. A separate alarm pages through the same bridge when the five-minute failure sum reaches one, without waiting for the backlog threshold; healthy zeroes or absent traffic allow recovery. Raw stdout keeps the EMF object at the log event's top level even with JSON console formatting. Existing Lambda log permissions suffice; no `PutMetricData` grant or secret is added.
 
+Failed batches also include `FailureDiagnostics`, a bounded histogram of fixed
+`phase`, `category`, and `count` values in that same log event. Phases distinguish
+missing stream keys, invalid source identities, snapshot reads, writes, and
+exhausted conditional retries. Provider exception names are mapped to fixed
+categories before the write catch masks their details; unknown values remain
+`unknown`. Transaction cancellation alone does not establish contention and has
+its own category. No original name, message, stack, cause, response body, record
+identity, or sequence is retained. These labels are log properties, not new
+metric dimensions or direct Sentry events. Healthy batches retain the existing
+zero metric without labels. The partial-batch checkpoints, fencing, and three
+conditional retry attempts remain unchanged.
+
+The labels support future investigations only. They cannot recover the cause of
+historical failures whose details were discarded, and aggregate recovery does
+not prove that an individual record recovered. Release this worker through the
+reviewed retained-backend deployment path; a frontend-only Hosting release does
+not update its Lambda code.
+
 ## Backfill CLI
 
 Run from `apps/web` using the authenticated BuzzKill account 743917687359 in us-east-1. Resolve the deployed `customer-search-indexer` function name from the reviewed retained stack; do not guess a name or pass another function. The helper verifies STS account, exact function ARN account/app, physical branch SSM parameter, expected derived table name, and nonpreview enabled configuration before doing any work. It does not read or print customer rows during dry run.

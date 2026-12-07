@@ -5,6 +5,7 @@ import { hash, INDEX_SOURCE_FIELDS } from "../shared/customerSearchIndex";
 import { indexWriter, synchronizeCustomer, type IndexWriter } from "../shared/customerIndexWriter";
 import { customerSearchDynamoClient as client, customerSourceTable, searchProjection } from "../shared/customerSearchStore";
 import { emitCustomerSearchRecordFailures } from "../shared/customerSearchMetrics";
+import { customerSearchFailure, customerSearchFailureDiagnostic, type CustomerSearchFailureDiagnostic } from "../shared/customerSearchDiagnostics";
 
 type BackfillCursor = { v: 1; binding: string; phase: "customers" | "manifests"; key: Record<string, string> | null };
 type BackfillEvent = { kind: "BACKFILL"; cursor?: string | null };
@@ -64,18 +65,22 @@ export async function handler(event: DynamoDBStreamEvent | BackfillEvent): Promi
   }
   if (!("Records" in event) || !Array.isArray(event.Records) || event.Records.length > 10) throw new Error("Customer search stream batch is invalid");
   const failures: { itemIdentifier: string }[] = [];
+  const diagnostics: CustomerSearchFailureDiagnostic[] = [];
   const writer = indexWriter();
   for (const record of event.Records) {
     const id = record.dynamodb?.Keys?.id?.S;
     const sequence = record.dynamodb?.SequenceNumber;
     if (!sequence) throw new Error("Customer search stream sequence is missing");
     try {
-      if (!id) throw new Error("Customer search stream key is missing");
+      if (!id) throw customerSearchFailure("stream_key");
       // Never use NewImage/OldImage: both may be stale when delivery retries or backfill races a change.
       await synchronizeCustomer(id, writer);
-    } catch { failures.push({ itemIdentifier: sequence }); }
+    } catch (error) {
+      failures.push({ itemIdentifier: sequence });
+      diagnostics.push(customerSearchFailureDiagnostic(error));
+    }
   }
   // Partial retries do not increment Lambda Errors. Emit only an aggregate, including healthy zeroes.
-  emitCustomerSearchRecordFailures(failures.length);
+  emitCustomerSearchRecordFailures(failures.length, diagnostics);
   return { batchItemFailures: failures };
 }
