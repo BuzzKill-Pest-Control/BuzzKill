@@ -37,6 +37,7 @@ describe("existing Customer stream maintenance", () => {
         Metrics: [{ Name: "RecordFailures", Unit: "Count" }],
       }] },
       FunctionName: "customer-search-indexer-test", RecordFailures: 1,
+      FailureDiagnostics: [{ phase: "snapshot", category: "unknown", count: 1 }],
     });
     expect(mocks.output.mock.calls[0][0]).not.toMatch(/private|Stale|good|bad|next|Sequence|customerId/);
   });
@@ -58,6 +59,36 @@ describe("existing Customer stream maintenance", () => {
     expect(mocks.output).not.toHaveBeenCalled();
     process.env.CUSTOMER_SEARCH_WORKER_ENABLED = "true";
     await expect(handler({ Records: Array.from({ length: 11 }, () => ({})) } as DynamoDBStreamEvent)).rejects.toThrow(/invalid/);
+  });
+  it("groups fixed failure labels while preserving partial checkpoints and all three CAS attempts", async () => {
+    mocks.snapshot.mockImplementation(async (id: string) => {
+      if (id.startsWith("read")) throw Object.assign(new Error("private source facts"), { name: "ThrottlingException" });
+      if (id === "unknown") throw { name: "private provider name", message: "private message", cause: "private cause" };
+      return { source: null, manifest: null };
+    });
+    mocks.commit.mockImplementation(async (id: string) => {
+      if (id === "write") throw Object.assign(new Error("private lookup keys"), { name: "AccessDeniedException" });
+      return id !== "conflict";
+    });
+    const ids = ["read1", "read2", "write", "conflict", undefined, "unknown", "healthy"];
+    const event = { Records: ids.map((id, i) => ({ dynamodb: {
+      Keys: id ? { id: { S: id } } : {}, SequenceNumber: `private-sequence-${i}`,
+      NewImage: { email: { S: "private@example.com" } },
+    } })) } as DynamoDBStreamEvent;
+    expect(await handler(event)).toEqual({ batchItemFailures: ids.slice(0, -1).map((_, i) => ({ itemIdentifier: `private-sequence-${i}` })) });
+    expect(mocks.commit.mock.calls.filter(([id]) => id === "conflict")).toHaveLength(3);
+    expect(mocks.commit.mock.calls.at(-1)?.[0]).toBe("healthy");
+    expect(mocks.output).toHaveBeenCalledOnce();
+    const metric = JSON.parse(mocks.output.mock.calls[0][0]);
+    expect(metric.RecordFailures).toBe(6);
+    expect(metric.FailureDiagnostics).toEqual([
+      { phase: "snapshot", category: "throttled", count: 2 },
+      { phase: "write", category: "access_denied", count: 1 },
+      { phase: "conflict_retry", category: "conflict", count: 1 },
+      { phase: "stream_key", category: "invalid_input", count: 1 },
+      { phase: "snapshot", category: "unknown", count: 1 },
+    ]);
+    expect(JSON.stringify(metric)).not.toMatch(/private|sequence|email|lookup|cause|healthy|read1|read2/);
   });
 });
 describe("bounded resumable source and orphan-manifest backfill", () => {
